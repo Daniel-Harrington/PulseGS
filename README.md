@@ -6,24 +6,23 @@
 [![Win64 DX12 SM6](Docs/Images/Platform.svg)](Docs/RendererSettings.ini)
 [![MIT license](Docs/Images/MIT.svg)](LICENSE)
 
-Screenshots are a work in progress - the rest works - before detailed yap below this should roughly 3-4x unreal imported gaussians rendering in vr.
-
+**Quick result** — In the Gorge Test 2 desktop stereo demo, PulseGS delivered **3.34×** the full renderer’s output rate, including reprojected views. [Download the preview](https://github.com/Daniel-Harrington/PulseGS/releases/tag/v0.1.0-preview)
 
 **Stereo rendering for static Gaussian scans in Unreal Engine.** Import a Gaussian PLY, drag the asset into a level and inspect it in stereo. PulseGS builds the detail hierarchy at import. No external bake script or AI service is required.
 
 PulseGS is an independent fork of **[Nano Gaussian Splatting (NanoGS)](https://github.com/TimChen1383/NanoGaussianSplatting)** by **[Tim Chen](https://github.com/TimChen1383)** and the **[NanoGS contributors](https://github.com/TimChen1383/NanoGaussianSplatting/graphs/contributors)**. Their Unreal integration, importer, cluster hierarchy, GPU sorting and Gaussian rasterizer form the foundation of this plugin.
 
-[![Gorge Test 2 rock face during a camera turn](Docs/Images/Gorge.png)](Docs/Images/Gorge-wide.png)
+[![Snow-covered ledge in Gorge Test 2 at full detail](Docs/Images/Gorge.png)](Docs/Images/Gorge-wide.png)
 
-*Gorge Test 2 · 8,269,640 Gaussians · Desktop stereo, left eye*
+*Gorge Test 2 · Snow-covered ledge · 8,269,640 Gaussians · Desktop stereo, left eye*
 
-### From motion to stillness at 50 cm
+### From motion to stillness
 
 | Turning · reprojected | Stationary · full detail |
 | :---: | :---: |
 | [![Rock face on the final frame of a turn](Docs/Images/Moving-preview.png)](Docs/Images/Gorge-moving.png) | [![Same rock face after 12 stationary frames](Docs/Images/Still-preview.png)](Docs/Images/Gorge-still.png) |
 
-The two frames share the same eye position and direction. Select either image for the **1832 × 1920** capture. [Frame measurements](Docs/Benchmarks.md#reconstruction-frames)
+The turn ends at the ledge shown above. Both frames use the same eye position and direction, 12 frames apart. Select either image for the **1832 × 1920** capture. [Frame measurements](Docs/Benchmarks.md#reconstruction-frames)
 
 ## Performance
 
