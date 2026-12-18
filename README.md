@@ -6,6 +6,9 @@
 [![Win64 DX12 SM6](Docs/Images/Platform.svg)](Docs/RendererSettings.ini)
 [![MIT license](Docs/Images/MIT.svg)](LICENSE)
 
+Screenshots are a work in progress - the rest works - before detailed yap below this should roughly 3-4x unreal imported gaussians rendering in vr.
+
+
 **Stereo rendering for static Gaussian scans in Unreal Engine.** Import a Gaussian PLY, drag the asset into a level and inspect it in stereo. PulseGS builds the detail hierarchy at import. No external bake script or AI service is required.
 
 PulseGS is an independent fork of **[Nano Gaussian Splatting (NanoGS)](https://github.com/TimChen1383/NanoGaussianSplatting)** by **[Tim Chen](https://github.com/TimChen1383)** and the **[NanoGS contributors](https://github.com/TimChen1383/NanoGaussianSplatting/graphs/contributors)**. Their Unreal integration, importer, cluster hierarchy, GPU sorting and Gaussian rasterizer form the foundation of this plugin.
