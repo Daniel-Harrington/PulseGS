@@ -1,0 +1,63 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+// Composite pass: converts sRGB-blended gaussian splat accumulation to linear
+// for proper integration with UE's linear SceneColor buffer.
+//
+// Gaussian splatting trains and evaluates colors in sRGB space. Alpha blending
+// must happen in sRGB space to produce correct results. The splat rendering pass
+// writes sRGB premultiplied-alpha colors to an intermediate render target.
+// This composite pass un-premultiplies, converts sRGB→linear, re-premultiplies,
+// and blends the result onto SceneColor.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture2D IntermediateTexture;
+#if GS_OCEANXL
+Texture2D OceanXLBackground;
+#endif
+SamplerState IntermediateSampler;
+
+#include "/Plugin/NanoGS/Private/LinearSplat.ush"
+
+struct FCompositeVSOutput
+{
+	float4 Position : SV_POSITION;
+};
+
+// Full-screen triangle: 3 vertices cover the entire screen
+FCompositeVSOutput MainVS(uint VertexId : SV_VertexID)
+{
+	FCompositeVSOutput Output;
+	float2 UV = float2((VertexId << 1) & 2, VertexId & 2);
+	Output.Position = float4(UV * 2.0 - 1.0, 0.0, 1.0);
+	return Output;
+}
+
+float4 MainPS(FCompositeVSOutput Input) : SV_Target0
+{
+	// Use SV_Position to load directly from intermediate RT (1:1 pixel mapping)
+	// This avoids UV scaling issues when ViewRect != full texture extent
+	int2 PixelPos = int2(Input.Position.xy);
+	float4 srgbAccum = IntermediateTexture.Load(int3(PixelPos, 0));
+
+#if GS_OCEANXL
+    // Signed DoG lobes must be combined with the background before clamping.
+    // Un-premultiplying by a negative/zero alpha would discard valid color.
+    if (all(srgbAccum == 0)) discard;
+    float3 BackgroundLinear = max(OceanXLBackground.Load(int3(PixelPos, 0)).rgb, 0);
+    float3 BackgroundDisplay = saturate((BackgroundLinear * (2.51 * BackgroundLinear + .03)) /
+                                       (BackgroundLinear * (2.43 * BackgroundLinear + .59) + .14));
+    float3 BackgroundSRGB = pow(BackgroundDisplay, 1.0 / 2.2);
+    float3 CombinedSRGB = saturate(srgbAccum.rgb + BackgroundSRGB * (1 - srgbAccum.a));
+    return float4(InverseACESTonemap(pow(CombinedSRGB, 2.2)), 1);
+#else
+
+	// Early out for fully transparent pixels (no splat contribution)
+	if (srgbAccum.a <= 0.0)
+	{
+		discard;
+	}
+
+	return LinearSplat(srgbAccum);
+#endif
+}

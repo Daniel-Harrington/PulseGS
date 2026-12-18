@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="145" height="24" role="img" aria-label="Win64 DX12 / SM6">
+  <title>Win64 DX12 / SM6</title>
+  <rect width="145" height="24" rx="5" fill="#22324a"/>
+  <path d="M57 0h83q5 0 5 5v14q0 5-5 5h-83z" fill="#acbcd1"/>
+  <g text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-weight="bold" font-size="12">
+    <text x="28.5" y="16.2" fill="white">Win64</text>
+    <text x="101.0" y="16.2" fill="#0d1728">DX12 / SM6</text>
+  </g>
+</svg>

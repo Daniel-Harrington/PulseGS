@@ -1,0 +1,11 @@
+#include "/Engine/Public/Platform.ush"
+Texture2D<float> DepthTexture;
+RWStructuredBuffer<uint> DepthBits;
+uint2 ViewSize;
+uint2 ViewMin;
+[numthreads(8,8,1)]
+void MainCS(uint3 Id : SV_DispatchThreadID)
+{
+    if (any(Id.xy >= ViewSize)) return;
+    DepthBits[Id.y*ViewSize.x+Id.x] = asuint(DepthTexture.Load(int3(Id.xy+ViewMin,0)));
+}

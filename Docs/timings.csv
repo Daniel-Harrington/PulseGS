@@ -1,0 +1,8 @@
+run,trajectory,mode,stereo_pairs,seconds,output_fps,geometry_pairs,reprojected_pairs,stationary_pairs,p95_ms,worst_ms,intervals_over_8_333ms,pose_sha256
+heldFull1,turn_and_travel,full,720,15.0982788,47.6876,,,,24.2842,27.6929,717,2dfa3bb273ad6eb2b62c48747e569a03afa53548929c59fd07f5a14397ac9ced
+heldAdaptive1,turn_and_travel,adaptive,720,4.4007215,163.6095,138,581,1,23.2205,32.7144,138,2dfa3bb273ad6eb2b62c48747e569a03afa53548929c59fd07f5a14397ac9ced
+mmSteady,turn_and_travel,adaptive_micro,720,4.5190582,159.3252,138,581,1,23.18,27.5715,138,2dfa3bb273ad6eb2b62c48747e569a03afa53548929c59fd07f5a14397ac9ced
+mmOffA,micromovement,adaptive,720,2.9627493,243.0175,72,648,0,17.6949,19.4881,67,6e5a37b85647da7d493f6def0647f2056d05d926bba650414a3d8e17c2a7e2dd
+mmOnA,micromovement,adaptive_micro,720,3.3801254,213.0098,75,645,0,16.5779,30.0495,76,6e5a37b85647da7d493f6def0647f2056d05d926bba650414a3d8e17c2a7e2dd
+mmOnB,micromovement,adaptive_micro,720,3.1991709,225.0583,75,645,0,16.5217,30.7832,76,6e5a37b85647da7d493f6def0647f2056d05d926bba650414a3d8e17c2a7e2dd
+mmOffB,micromovement,adaptive,720,2.9658395,242.7643,72,648,0,17.5469,19.2461,65,6e5a37b85647da7d493f6def0647f2056d05d926bba650414a3d8e17c2a7e2dd

@@ -1,0 +1,46 @@
+#include "/Engine/Public/Platform.ush"
+
+float4 PointerCorners[388];
+float4 PointerParams[97];
+Texture2D PointerSplatMask;
+Texture2D PointerSceneDepth;
+
+struct FPointerVSOutput
+{
+    float4 Position : SV_POSITION;
+    float2 UV : TEXCOORD0;
+    nointerpolation float3 Params : TEXCOORD1;
+};
+
+FPointerVSOutput MainVS(uint VertexId : SV_VertexID, uint InstanceId : SV_InstanceID)
+{
+    const uint Corners[6] = {0,1,2,2,1,3};
+    uint Corner = Corners[VertexId];
+    FPointerVSOutput Out;
+    Out.Position = PointerCorners[InstanceId * 4 + Corner];
+    Out.UV = float2(Corner & 1, Corner >> 1) * 2.0 - 1.0;
+    Out.Params = PointerParams[InstanceId].xyz;
+    return Out;
+}
+
+float4 MainPS(FPointerVSOutput In) : SV_Target0
+{
+    int2 Pixel = int2(In.Position.xy);
+    bool Beam = In.Params.y > .5;
+    // Splats also write depth, so a collision proxy can be behind that depth
+    // even when it describes the same visible surface. For marks the splat
+    // accumulation is the coverage mask: opaque hands already prevented splat
+    // coverage during the original pass. Only the free-space beam tests depth.
+    float OpaqueDepth = PointerSceneDepth.Load(int3(Pixel,0)).r;
+    if (Beam && In.Position.z + 0.000001 < OpaqueDepth) discard;
+    // Capsule-shaped segments join successive samples into a continuous stroke.
+    float Aspect = max(In.Params.z,1.0);
+    float2 Capsule = float2(max(abs(In.UV.x)*Aspect-(Aspect-1.0),0.0),In.UV.y);
+    float Radius2 = dot(Capsule,Capsule);
+    float Feather = Beam ? pow(saturate(1.0-abs(In.UV.x)), 1.8) : pow(saturate(1.0-Radius2), 2.0);
+    float Mask = Beam ? 1.0 : saturate(PointerSplatMask.Load(int3(Pixel,0)).a * 4.0);
+    float Alpha = In.Params.x * Feather * Mask;
+    if (Alpha < .001) discard;
+    // A translucent cyan annotation, not a light or a change to any splat color.
+    return float4(float3(.08,.72,.85) * Alpha, Alpha);
+}

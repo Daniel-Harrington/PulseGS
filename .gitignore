@@ -1,0 +1,17 @@
+/Binaries/
+/Intermediate/
+/DerivedDataCache/
+/Saved/
+/.vs/
+*.sln
+*.vcxproj*
+*.pdb
+*.dll
+*.obj
+*.lib
+*.exp
+*.log
+*.zip
+*.uasset
+*.umap
+*.ply

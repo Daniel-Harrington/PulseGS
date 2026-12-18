@@ -1,0 +1,33 @@
+{
+  "FileVersion": 3,
+  "Version": 2,
+  "VersionName": "0.1.0-preview",
+  "FriendlyName": "PulseGS",
+  "Description": "Independent fork of NanoGS (Nano Gaussian Splatting) by Tim Chen and contributors. Adds stereo reprojection and adaptive detail for Gaussian scans.",
+  "Category": "Rendering",
+  "CreatedBy": "Tim Chen & NanoGS contributors (original) / PulseGS contributors (fork)",
+  "CreatedByURL": "https://github.com/TimChen1383/NanoGaussianSplatting",
+  "DocsURL": "",
+  "MarketplaceURL": "",
+  "SupportURL": "",
+  "CanContainContent": true,
+  "IsBetaVersion": true,
+  "IsExperimentalVersion": false,
+  "Installed": false,
+  "Modules": [
+    {
+      "Name": "NanoGS",
+      "Type": "Runtime",
+      "LoadingPhase": "PostConfigInit"
+    },
+    {
+      "Name": "NanoGSEditor",
+      "Type": "Editor",
+      "LoadingPhase": "Default"
+    }
+  ],
+  "EnabledByDefault": false,
+  "SupportedTargetPlatforms": [
+    "Win64"
+  ]
+}

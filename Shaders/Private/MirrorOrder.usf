@@ -1,0 +1,22 @@
+#include "/Engine/Public/Platform.ush"
+RWStructuredBuffer<uint> AIds;
+RWStructuredBuffer<uint> ADepths;
+RWStructuredBuffer<uint> AArgs;
+RWStructuredBuffer<uint> AParams;
+RWStructuredBuffer<uint> BIds;
+RWStructuredBuffer<uint> BDepths;
+RWStructuredBuffer<uint> BArgs;
+RWStructuredBuffer<uint> BParams;
+
+[numthreads(256,1,1)]
+void MainCS(uint3 dt : SV_DispatchThreadID)
+{
+    uint i = dt.x;
+    if (i < 2) BParams[i] = AParams[i];
+    if (i < 10) BArgs[i] = AArgs[i];
+    if (i < AParams[0])
+    {
+        BIds[i] = AIds[i];
+        BDepths[i] = ADepths[i];
+    }
+}

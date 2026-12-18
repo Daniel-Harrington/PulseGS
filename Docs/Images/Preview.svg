@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="113" height="24" role="img" aria-label="Preview 0.1.0">
+  <title>Preview 0.1.0</title>
+  <rect width="113" height="24" rx="5" fill="#22324a"/>
+  <path d="M65 0h43q5 0 5 5v14q0 5-5 5h-43z" fill="#8faeff"/>
+  <g text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-weight="bold" font-size="12">
+    <text x="32.5" y="16.2" fill="white">Preview</text>
+    <text x="89.0" y="16.2" fill="#0d1728">0.1.0</text>
+  </g>
+</svg>

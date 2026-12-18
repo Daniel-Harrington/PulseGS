@@ -1,0 +1,93 @@
+#include "/Engine/Public/Platform.ush"
+
+ByteAddressBuffer FoveationHierarchy;
+RWStructuredBuffer<float2> OutWeights;
+uint SplatCount;
+float4x4 LocalToWorld;
+float4x4 WorldToClip;
+float4 FrustumScale;
+float4 FoveaOriginGuard;
+float4 FoveaDirectionScale;
+float3 FoveaTrailingDirection;
+float4 FoveaAngles;
+uint DistanceAdaptive;
+
+// Signed distance of the entire group from the protected cone. Both eyes
+// classify the same group, including footprints that straddle the boundary.
+float PeripheralWeight(float3 offset, float3 direction, float radius)
+{
+    float axial = dot(offset, direction);
+    float lateral = length(offset - axial * direction);
+    float inner = lateral * FoveaAngles.x - axial * FoveaAngles.y - radius;
+    float outer = lateral * FoveaAngles.z - axial * FoveaAngles.w - radius;
+    return axial < -radius ? 1 : smoothstep(0, 1, saturate(inner / max(inner - outer, 1e-5)));
+}
+
+float SelectGroup(uint group, uint count, uint base, bool coarse)
+{
+    float4 bounds = asfloat(FoveationHierarchy.Load4(base + 16 * group));
+    float4 world = mul(float4(bounds.xyz, 1), LocalToWorld);
+    float3 offset = world.xyz - FoveaOriginGuard.xyz;
+    float radius = bounds.w * FoveaDirectionScale.w + FoveaOriginGuard.w + .006 * length(offset);
+    float4 clip = mul(world, WorldToClip);
+    float4 sides = clip.w + float4(clip.x, -clip.x, clip.y, -clip.y);
+    // Allow additional projection and low-pass footprint margin at image edges.
+    if (clip.w < -radius || any(sides < -2 * radius * FrustumScale - .02 * abs(clip.w)))
+    {
+        return -1;
+    }
+    float distanceToCenter = length(offset);
+    if (DistanceAdaptive)
+    {
+        // Use the nearest extent, so a large foreground group stays fine too.
+        float nearest = max(0, distanceToCenter - radius);
+        if (nearest <= 125)
+        {
+            return 0;
+        }
+        // Inflate the protected cone up to three metres. At the near
+        // boundary this covers the whole view, at the far boundary only the cone.
+        radius += distanceToCenter * (1 - smoothstep(125, 300, nearest));
+    }
+    // Keep a wider shoulder for the 64-leaf level.
+    if (coarse) radius += .045 * distanceToCenter;
+    float band = min(PeripheralWeight(offset, FoveaDirectionScale.xyz, radius),
+                     PeripheralWeight(offset, FoveaTrailingDirection, radius));
+    // Stable group thresholds distribute smooth merges throughout the annulus.
+    uint hash = group * 747796405u + 2891336453u;
+    hash = ((hash >> ((hash >> 28u) + 4u)) ^ hash) * 277803737u;
+    float start = .65 * ((hash >> 8u) / 16777216.0);
+    float weight = smoothstep(start, start + .35, band);
+    if (weight > 0)
+    {
+        uint shapeBase = base + 16 * count + 32 * group;
+        float spread = asfloat(FoveationHierarchy.Load(shapeBase + 28));
+        float spreadAngle = spread * FoveaDirectionScale.w / max(distanceToCenter, 1);
+        float tolerance = 1;
+        if (DistanceAdaptive)
+        {
+            // Permit a larger merge only at greater eccentricities in both rays.
+            float cosine = max(dot(offset, FoveaDirectionScale.xyz), dot(offset, FoveaTrailingDirection)) / max(distanceToCenter, 1);
+            tolerance += (DistanceAdaptive == 3 ? .5 : 1.0) * smoothstep(.03, .24, 1 - cosine);
+        }
+        weight *= 1 - smoothstep(.012 * tolerance, .035 * tolerance, spreadAngle);
+    }
+    return weight;
+}
+
+[numthreads(256, 1, 1)]
+void MainCS(uint3 id : SV_DispatchThreadID)
+{
+    uint group = id.x;
+    uint count = (SplatCount + 3) / 4;
+    if (group >= count) return;
+    uint base = 4 * SplatCount;
+    float fine = SelectGroup(group, count, base, false);
+    float coarse = 0;
+    if (DistanceAdaptive == 2)
+    {
+        coarse = max(0, SelectGroup(group / 16, (count + 15) / 16, base + 144 * count, true));
+        if (coarse > 0 && (group & 15u) == 0) fine = max(fine, coarse);
+    }
+    OutWeights[group] = float2(fine, coarse);
+}

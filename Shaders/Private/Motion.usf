@@ -1,0 +1,316 @@
+#include "/Engine/Public/Platform.ush"
+
+Texture2D<float> AnchorZ;
+Texture2D<float> AnchorOpaque;
+Texture2D<float> CurrentZ;
+RWTexture2D<uint> OutTiles;
+RWTexture2D<uint2> OutUV;
+float4x4 ToAnchor;
+float NearLimit;
+uint ReprojectFlags;
+uint2 Rows;
+uint2 RectMin;
+uint2 RectSize;
+uint EyeIndex;
+
+float2 Pixel(float4 h)
+{
+    return (h.xy / max(1e-6,h.w)*float2(.5,-.5) + .5)*RectSize;
+}
+
+// Solve the depth on the new ray that maps to a sampled anchor depth.
+// This handles asymmetric per-eye projections and the reversed depth buffer.
+float SolveZ(float z,float4 ray,float4 delta)
+{
+    return (z*ray.w-ray.z)/(delta.z-z*delta.w);
+}
+
+uint FineMask;
+groupshared uint Repair[16];
+#if GS_FLOW
+Texture2D<float4> ReferenceRGBA;
+RWTexture2D<float> FlowDepth;
+groupshared uint MinZ;
+#endif
+float RefDepth(int2 xy)
+{
+    float z=AnchorZ.Load(int3(xy,0));
+#if GS_FLOW
+    z/=max(1.e-4,ReferenceRGBA.Load(int3(xy,0)).a);
+#endif
+    return z;
+}
+[numthreads(8,8,1)]
+void ReprojectCS(uint3 tid:SV_DispatchThreadID,uint3 group:SV_GroupID,uint lane:SV_GroupIndex)
+{
+    uint2 at=uint2(0,Rows.x);
+    uint2 extent=uint2(RectSize.x,Rows.y-Rows.x);
+    bool fine=(ReprojectFlags&4)!=0;
+    uint shift=fine ? 1:2;
+    uint mask=fine?1:3;
+    uint side=fine?4:2;
+    uint2 grid=(RectSize+mask)>>shift;
+    uint2 cell=(at>>shift)+group.xy*side+uint2(lane%side,lane/side);
+#if GS_FLOW
+    uint2 block=group.xy+(at>>3)+uint2(EyeIndex*((RectSize.x+7)/8),0);
+    if(!lane) MinZ=asuint(1.);
+    if(ReprojectFlags&8)
+#else
+    if(ReprojectFlags&1)
+#endif
+    {
+#if GS_FLOW
+        if(!lane) FlowDepth[block]=0;
+#endif
+        if(lane<side*side && all(cell<grid)) OutTiles[cell+uint2(EyeIndex*grid.x,0)]=fine ? 15:1;
+        return;
+    }
+    if (lane<side*side) Repair[lane]=0;
+    GroupMemoryBarrierWithGroupSync();
+    uint2 xy=tid.xy+at;
+    if (all(xy<RectSize))
+    {
+        float2 ndc=((xy+.5)/RectSize-.5)*float2(2,-2);
+        float4 ray=mul(float4(ndc,0,1),ToAnchor);
+        float4 delta=ToAnchor[2];
+        float2 base=Pixel(ray);
+        float2 uv=base-at;
+        [unroll] for (int i=0;i<2;++i)
+        {
+            float z=RefDepth(int2(uv));
+            uv=Pixel(ray+delta*SolveZ(z,ray,delta))-at;
+        }
+        if(ReprojectFlags&2)
+        {
+            [unroll] for(uint j=0;j<2;++j)
+            {
+                float sampleZ=RefDepth(int2(uv));
+                uv=Pixel(ray+delta*SolveZ(sampleZ,ray,delta))-at;
+            }
+        }
+        int2 k=int2(floor(uv-.5));
+#if GS_FLOW && GS_STRIP_CONFIDENCE
+        // The depth normalization already needs alpha from these four taps.
+        // Keep their premultiplied colour for contrast and coverage estimates.
+        float4 c00=ReferenceRGBA.Load(int3(k,0));
+        float4 c10=ReferenceRGBA.Load(int3(k+int2(1,0),0));
+        float4 c01=ReferenceRGBA.Load(int3(k+int2(0,1),0));
+        float4 c11=ReferenceRGBA.Load(int3(k+1,0));
+        float4 z4=float4(AnchorZ.Load(int3(k,0)),AnchorZ.Load(int3(k+int2(1,0),0)),
+                         AnchorZ.Load(int3(k+int2(0,1),0)),AnchorZ.Load(int3(k+1,0)))
+                   / max(1.e-4,float4(c00.a,c10.a,c01.a,c11.a));
+#else
+        float4 z4=float4(RefDepth(k),RefDepth(k+int2(1,0)),
+                         RefDepth(k+int2(0,1)),RefDepth(k+1));
+#endif
+        float lo=min(min(z4.x,z4.y),min(z4.z,z4.w));
+        float hi=max(max(z4.x,z4.y),max(z4.z,z4.w));
+        float prevZ=RefDepth(int2(uv));
+        float zNow=SolveZ(prevZ,ray,delta);
+        float2 residual=Pixel(ray+zNow*delta)-at-uv;
+        float2 displacement=base-at-uv;
+        float parallax=length(displacement);
+        // A missing neighbour, inconsistent inverse lookup or occlusion is
+        // never filled with a nearby colour. Force original geometry instead.
+        bool bad=any(uv<1) || any(uv>float2(extent)-1) || lo<=0 || !(zNow>0 && zNow<=1) ||
+            hi>NearLimit ||
+#if GS_FLOW
+            parallax>40 ||
+            dot(residual,residual)>.95 || (hi-lo)*parallax>1.7*hi ||
+#else
+            parallax>12 ||
+            dot(residual,residual)>.36 || (hi-lo)*parallax > .85*hi ||
+#endif
+#if GS_PADDED
+            false;
+        float opaque=0;
+#else
+            CurrentZ.Load(int3(RectMin+xy,0))!=0 ||
+            AnchorOpaque.Load(int3(k,0))!=0 || AnchorOpaque.Load(int3(k+1,0))!=0 ||
+            AnchorOpaque.Load(int3(k+int2(1,0),0))!=0 || AnchorOpaque.Load(int3(k+int2(0,1),0))!=0;
+        float opaque=CurrentZ.Load(int3(RectMin+xy,0));
+#endif
+#if GS_FLOW
+        bad=bad || (ReprojectFlags&1)!=0;
+#if GS_STRIP_CONFIDENCE
+        // A depth spread matters when the projected footprint also moves.
+        // Estimate the local subpixel error and weight it by the colour range.
+        // A low-contrast slope can safely move farther than a sharp rock edge.
+        float4 span=max(max(c00,c10),max(c01,c11))-min(min(c00,c10),min(c01,c11));
+        float contrast=max(max(span.x,span.y),max(span.z,span.w));
+        float drift=(hi-lo)*parallax/max(1.e-6,hi);
+        float err2=max(dot(residual,residual),drift*drift);
+        float tolerance=(ReprojectFlags&16u) ? .09 : .125;
+        bad=bad || err2*contrast*contrast > tolerance*tolerance;
+#endif
+        if (bad)
+        {
+
+            // Depth only counts as a blocker with continuous, saturated
+            // coverage, a consistent inverse lookup and margin behind it.
+            bool solid=lo>0 && hi<NearLimit*.85 && hi<1.15*lo && zNow>0 && zNow<1 &&
+                dot(residual,residual)<1 && parallax<36 && ReferenceRGBA.Load(int3(int2(uv),0)).a>.989;
+            float limit=solid ? .90*min(zNow,SolveZ(lo,ray,delta)):0;
+            InterlockedMin(MinZ,asuint(max(opaque,limit)));
+        }
+#endif
+        if (bad)
+        {
+            uint idx=((xy.y&7)>>shift)*side+((xy.x&7)>>shift);
+            uint bit=fine ? 1u<<((xy.y&1)*2+(xy.x&1)) : 1u;
+            InterlockedOr(Repair[idx], bit | (opaque!=0 ? 0x80000000u : 0u));
+        }
+        // RestorePS reads this only when the repair bit is clear.
+#if GS_PADDED
+        if(!bad)
+#endif
+        {
+            uint2 q=uint2(saturate(uv/extent)*65535+.5);
+            OutUV[xy+uint2(EyeIndex*RectSize.x,0)]=uint2(q.x|(q.y<<16),asuint(zNow));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+#if GS_FLOW
+    if(!lane) FlowDepth[block]=asfloat(MinZ);
+#endif
+    if (lane<side*side)
+    {
+        if (all(cell<grid)) OutTiles[cell+uint2(EyeIndex*grid.x,0)]=Repair[lane];
+    }
+}
+
+Texture2D<uint> SourceMask;
+RWTexture2D<uint> Prefix;
+uint2 GridSize;
+uint Vertical;
+groupshared uint Scan[128];
+
+// Each 128-lane group owns a complete row or column of one eye. Keep the
+// low bit as the original tile classification for the final full-screen pass.
+[numthreads(128,1,1)]
+void PrefixCS(uint3 group:SV_GroupID,uint lane:SV_GroupIndex)
+{
+    uint size=Vertical?GridSize.y:GridSize.x;
+    uint stride=(size+127)/128;
+    uint start=lane*stride;
+    uint end=min(start+stride,size);
+    uint2 origin=uint2(group.y*GridSize.x,0)+(Vertical?uint2(group.x,0):uint2(0,group.x));
+    uint2 stepXY=Vertical?uint2(0,1):uint2(1,0);
+    uint total=0;
+    uint bits=FineMask ? 4:1;
+    [loop] for (uint i=start;i<end;++i)
+    {
+        uint item=SourceMask.Load(int3(origin+i*stepXY,0))&0x7fffffffu;
+        total+=Vertical ? item>>bits : uint(item!=0);
+    }
+    Scan[lane]=total;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint d=1;d<128;d<<=1)
+    {
+        uint v=lane>=d ? Scan[lane-d] : 0;
+        GroupMemoryBarrierWithGroupSync();
+        Scan[lane]+=v;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint sum=Scan[lane]-total;
+    [loop] for (uint j=start;j<end;++j)
+    {
+        uint2 loc=origin+j*stepXY;
+        uint v=SourceMask.Load(int3(loc,0));
+        sum+=Vertical ? (v&0x7fffffffu)>>bits : uint(v!=0);
+        Prefix[loc]=(sum<<bits)|(v&(FineMask ? 0x8000000fu:0x80000001u));
+    }
+}
+
+Texture2D<float4> AnchorColor;
+Texture2D<uint> MotionTiles;
+Texture2D<uint2> MotionUV;
+SamplerState LinearClamp;
+#if GS_LOCAL
+StructuredBuffer<uint> LocalCounts;
+StructuredBuffer<uint> LocalSlots;
+#endif
+float4 RestorePS(float4 pos:SV_Position,out float depth:SV_Depth):SV_Target0
+{
+    uint2 p=uint2(pos.xy)-RectMin;
+    uint2 grid=FineMask ? (RectSize+1)/2 : (RectSize+3)/4;
+    uint bit=FineMask ? 1u<<((p.y&1)*2+(p.x&1)) : 1u;
+    if((MotionTiles.Load(int3((p>>(FineMask?1:2))+uint2(EyeIndex*grid.x,0),0))&bit)!=0)
+    {
+#if GS_LOCAL
+        uint cell=(EyeIndex*grid.y+(p.y>>2))*grid.x+(p.x>>2);
+        uint n=LocalCounts[cell];
+        if(n && n<=64)
+        {
+            uint addr=64*cell+3*((p.x&3)+4*(p.y&3));
+            depth=asfloat(LocalSlots[addr+2]);
+            if(depth<=0) discard;
+            uint a=LocalSlots[addr], b=LocalSlots[addr+1];
+            return f16tof32(uint4(a&65535,a>>16,b&65535,b>>16));
+        }
+#endif
+        discard;
+    }
+    uint2 packed=MotionUV.Load(int3(p+uint2(EyeIndex*RectSize.x,0),0));
+    float2 uv=float2(packed.x&65535,packed.x>>16)/65535.0;
+    depth=asfloat(packed.y);
+    // Separable cubic interpolation with the four small corner lobes omitted.
+    // Use the four local texels as a clamp to prevent bright edge overshoot.
+    uint sx,sy; AnchorColor.GetDimensions(sx,sy);
+    float2 size=float2(sx,sy);
+    float2 tex=uv*size;
+    float2 origin=floor(tex-.5)+.5;
+    float2 f=tex-origin;
+    float2 w0=-.5*f*(1-f)*(1-f);
+    float2 w3=-.5*f*f*(1-f);
+    float2 w2=f*(.5+f*(2-1.5*f));
+    float2 wc=1-w0-w3;
+    float2 mid=(origin+w2/wc)/size;
+    float2 low=(origin-1)/size;
+    float2 high=(origin+2)/size;
+    float4 center=AnchorColor.SampleLevel(LinearClamp,mid,0);
+    float4 outColor=wc.x*wc.y*center
+        +w0.x*wc.y*AnchorColor.SampleLevel(LinearClamp,float2(low.x,mid.y),0)
+        +w3.x*wc.y*AnchorColor.SampleLevel(LinearClamp,float2(high.x,mid.y),0)
+        +w0.y*wc.x*AnchorColor.SampleLevel(LinearClamp,float2(mid.x,low.y),0)
+        +w3.y*wc.x*AnchorColor.SampleLevel(LinearClamp,float2(mid.x,high.y),0);
+    outColor/=wc.x+wc.y-wc.x*wc.y;
+    int2 k=int2(origin);
+    float4 c0=AnchorColor.Load(int3(k,0)),c1=AnchorColor.Load(int3(k+1,0));
+    float4 c2=AnchorColor.Load(int3(k+int2(1,0),0)),c3=AnchorColor.Load(int3(k+int2(0,1),0));
+    return clamp(outColor,min(min(c0,c1),min(c2,c3)),max(max(c0,c1),max(c2,c3)));
+}
+
+// Reversed depth. Reused pixels will be replaced unconditionally, while
+// any unoccluded fresh pixel must force a block to stay open.
+RWTexture2D<float> BlockZ;
+groupshared uint Farthest;
+[numthreads(8,8,1)]
+void BlockCS(uint3 group:SV_GroupID,uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex)
+{
+    if(!lane) Farthest=asuint(1.0);
+    GroupMemoryBarrierWithGroupSync();
+    uint2 p=tid.xy*2;
+    uint2 cell=FineMask ? (p>>1)+uint2(EyeIndex*((RectSize.x+1)/2),0) : (p>>2)+uint2(EyeIndex*((RectSize.x+3)/4),0);
+    uint code=SourceMask.Load(int3(cell,0));
+    if(all(p<RectSize) && code)
+    {
+        float z=1;
+        [unroll] for(uint j=0;j<4;++j)
+        {
+            uint2 q=p+uint2(j&1,j>>1);
+            if(all(q<RectSize) && (!FineMask || (code&(1u<<j)))) z=min(z,CurrentZ.Load(int3(RectMin+q,0)));
+        }
+        InterlockedMin(Farthest,asuint(z));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(!lane) BlockZ[group.xy+uint2(EyeIndex*((RectSize.x+15)/16),0)]=asfloat(Farthest);
+}
+
+float CoverPS(float4 pos:SV_Position):SV_Depth
+{
+    uint2 p=uint2(pos.xy)-RectMin;
+    uint2 c=(p>>1)+uint2(EyeIndex*((RectSize.x+1)/2),0);
+    if(MotionTiles.Load(int3(c,0)) & (1u<<((p.y&1)*2+(p.x&1)))) discard;
+    return 1.0;
+}

@@ -1,0 +1,193 @@
+#include "/Engine/Public/Platform.ush"
+#include "/Plugin/NanoGS/Private/GaussianDataTypes.ush"
+
+// A 4x4 repair cell either resolves completely here or stays on the ordinary
+// renderer. Each eye uses its own footprint, opacity, depth and SH colour.
+StructuredBuffer<FGaussianSplatViewData> LeftView;
+StructuredBuffer<FGaussianSplatViewData> RightView;
+RWStructuredBuffer<uint> Keys;
+RWStructuredBuffer<uint> Counts;
+RWStructuredBuffer<uint> Slots;
+RWStructuredBuffer<uint> Work;
+RWStructuredBuffer<uint> Schedule;
+Texture2D<uint> Tiles;
+uint2 ImageSize;
+uint2 CellSize;
+uint SourceCount;
+#define CAP 64
+
+// Long projected footprints must not monopolize a wave that also contains
+// tiny splats. Defer them to a cooperative 64-lane dispatch.
+bool Bin(uint id, FGaussianSplatViewData v, uint eye, bool cooperative, uint lane)
+{
+    if(v.ClipPosition.w<=0) return true;
+    float2 pos=(v.ClipPosition.xy/v.ClipPosition.w*float2(.5,-.5)+.5)*ImageSize;
+    float2 r=sqrt(v.Axis1*v.Axis1+v.Axis2*v.Axis2)*.5*ImageSize*(1+v.TranslatedWorldPosPad)+.6;
+    uint2 a=uint2(clamp(pos-r,0,float2(ImageSize)-1))>>2;
+    uint2 b=uint2(clamp(pos+r,0,float2(ImageSize)-1))>>2;
+    uint2 size=b-a+1;
+    uint area=size.x*size.y;
+    if(!cooperative && area>32)
+    {
+        uint address;
+        uint head=CellSize.x*CellSize.y*2+1;
+        InterlockedAdd(Work[head],1,address);
+        Work[head+1+address]=id|(eye<<31);
+        return true;
+    }
+    bool localOnly=true;
+    [loop] for(uint i=lane;i<area;i+=(cooperative?64:1))
+    {
+        uint y=a.y+i/size.x, x=a.x+i%size.x;
+        uint code=Tiles.Load(int3(x+eye*CellSize.x,y,0));
+        if(!(code&1)) continue;
+        // Keep opaque scene intersections on the hardware depth path.
+        if(code&0x80000000u) {localOnly=false; continue;}
+        uint cell=(eye*CellSize.y+y)*CellSize.x+x;
+        uint slot;
+        InterlockedAdd(Counts[cell],1,slot);
+        if(slot==0)
+        {
+            uint at;
+            InterlockedAdd(Work[0],1,at);
+            Work[at+1]=cell;
+        }
+        if(slot<CAP) Slots[cell*CAP+slot]=id;
+        else localOnly=false;
+    }
+    return localOnly;
+}
+
+[numthreads(1,1,1)]
+void ResetCS()
+{
+    // A dense mask (e.g. against the wall) favours the hardware pass.
+    // Read the inclusive totals directly instead of stalling for readback.
+    uint total=(Tiles.Load(int3(CellSize-1,0))&0x7fffffffu)>>1;
+    total+=(Tiles.Load(int3(2*CellSize.x-1,CellSize.y-1,0))&0x7fffffffu)>>1;
+    Schedule[0]=total && total<CellSize.x*CellSize.y ? (SourceCount+255)/256 : 0;
+    Schedule[1]=1;
+    Schedule[2]=1;
+    Work[0]=0;
+    Work[2*CellSize.x*CellSize.y+1]=0;
+}
+
+[numthreads(256,1,1)]
+void BinCS(uint3 tid:SV_DispatchThreadID)
+{
+    uint id=tid.x;
+    if(id>=SourceCount || Keys[id]==0xffffffffu) return;
+    bool l=Bin(id,LeftView[id],0,false,0);
+    bool r=Bin(id,RightView[id],1,false,0);
+    if(l && r) Keys[id]=0xffffffffu;
+}
+
+[numthreads(1,1,1)]
+void WideArgsCS()
+{
+    uint n=Work[2*CellSize.x*CellSize.y+1];
+    Schedule[0]=min(n,32768u);
+    Schedule[1]=max(1u,(n+32767)/32768);
+    Schedule[2]=1;
+}
+
+[numthreads(64,1,1)]
+void WideCS(uint3 group:SV_GroupID,uint lane:SV_GroupIndex)
+{
+    uint rank=group.x+group.y*32768;
+    uint head=2*CellSize.x*CellSize.y+1;
+    if(rank>=Work[head]) return;
+    uint code=Work[head+1+rank], id=code&0x7fffffffu;
+    FGaussianSplatViewData v=LeftView[id];
+    if(code>>31) v=RightView[id];
+    if(!Bin(id,v,code>>31,true,lane))
+    {
+        uint k=asuint(v.ClipPosition.z/v.ClipPosition.w);
+        InterlockedMin(Keys[id],k^((-(int)(k>>31))|0x80000000u));
+    }
+}
+
+[numthreads(1,1,1)]
+void ArgsCS()
+{
+    Schedule[0]=min(Work[0],32768u);
+    Schedule[1]=max(1u,(Work[0]+32767)/32768);
+    Schedule[2]=1;
+}
+
+groupshared uint2 Order[CAP];
+groupshared float2 Center[CAP];
+groupshared float4 Conic[CAP];
+groupshared float4 Tint[CAP];
+groupshared float Depth[CAP];
+groupshared float Band[CAP];
+
+[numthreads(CAP,1,1)]
+void DrawCS(uint3 group:SV_GroupID,uint lane:SV_GroupIndex)
+{
+    uint rank=group.x+32768*group.y;
+    if(rank>=Work[0]) return;
+    uint cell=Work[rank+1], n=Counts[cell], start=cell*CAP;
+    uint eye=cell/(CellSize.x*CellSize.y);
+    uint2 origin=4*uint2(cell%CellSize.x,(cell/CellSize.x)%CellSize.y);
+    uint2 key=0;
+    if(lane<n)
+    {
+        uint id=Slots[start+lane];
+        FGaussianSplatViewData v=LeftView[id];
+        if(eye) v=RightView[id];
+        float z=v.ClipPosition.z/v.ClipPosition.w;
+        // Overflow restores the first CAP references as well. Later ones
+        // were retained during binning. Duplicate writes share the same key.
+        if(n>CAP)
+        {
+            uint raw=asuint(z);
+            InterlockedMin(Keys[id],raw^((-(int)(raw>>31))|0x80000000u));
+        }
+        Center[lane]=(v.ClipPosition.xy/v.ClipPosition.w*float2(.5,-.5)+.5)*ImageSize;
+        float2 a=v.Axis1*float2(.5,-.5)*ImageSize;
+        float2 b=v.Axis2*float2(.5,-.5)*ImageSize;
+        float det=a.x*b.y-a.y*b.x;
+        Conic[lane]=abs(det)>1e-20 ? float4(b.y,-b.x,-a.y,a.x)/det : 0;
+        Tint[lane]=float4(UnpackHalf2x16(v.PackedColorRG),UnpackHalf2x16(v.PackedColorBA));
+        Band[lane]=asfloat(v.Padding);
+        Depth[lane]=z;
+        key=uint2(asuint(z),id);
+    }
+    if(n>CAP) return;
+    // Rank the depth and source ID together, reversing the stable global
+    // order for front-to-back compositing. Each lane reads its own payload.
+    Order[lane]=key;
+    GroupMemoryBarrierWithGroupSync();
+    uint offset=0;
+    [unroll] for(uint i=0;i<CAP;++i)
+    {
+        uint2 other=Order[i];
+        offset+=uint(other.x>key.x || (other.x==key.x && other.y>key.y));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(lane<n) Order[offset]=uint2(lane,0);
+    GroupMemoryBarrierWithGroupSync();
+    if(lane>=16) return;
+    float2 p=origin+uint2(lane&3,lane>>2)+.5;
+    float4 c=0;
+    float z0=0,T=1;
+    [loop] for(uint j=0;j<n && T>0.000244140625;++j)
+    {
+        uint k=Order[j].x;
+        float2 d=p-Center[k]; float4 m=Conic[k];
+        float2 q=float2(dot(d,m.xy),dot(d,m.zw));
+        float r2=dot(q,q);
+        if(r2>1 || !any(m) || Depth[k]<=0 || Depth[k]>1) continue;
+        float g=(exp(-4*r2)-exp(-4.))/(1-exp(-4.));
+        float alpha=saturate(Tint[k].a*g*saturate(8-8*r2*Band[k]));
+        if(alpha<1./255.) continue;
+        z0=max(z0,Depth[k]);
+        c.rgb+=T*alpha*Tint[k].rgb;
+        T*=1-alpha;
+    }
+    c.a=1-T;
+    Slots[start+3*lane]=PackHalf2x16(c.rg);
+    Slots[start+3*lane+1]=PackHalf2x16(c.ba);
+    Slots[start+3*lane+2]=asuint(z0);
+}

@@ -1,0 +1,66 @@
+#include "/Engine/Public/Platform.ush"
+
+Texture2D<float> SceneZ;
+Texture2D<float> SavedOpaque;
+RWTexture2D<float> Snapshot;
+RWBuffer<uint> Changed;
+uint2 RectMin;
+uint2 RectSize;
+
+[numthreads(16,16,1)]
+void SaveDepthCS(uint3 id : SV_DispatchThreadID)
+{
+    if (all(id.xy < RectSize))
+        Snapshot[id.xy] = SceneZ.Load(int3(RectMin + id.xy, 0));
+}
+
+groupshared uint Mismatch;
+[numthreads(16,16,1)]
+void CompareCS(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    if (lane == 0) Mismatch = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (all(id.xy < RectSize))
+    {
+        uint now = asuint(SceneZ.Load(int3(RectMin + id.xy, 0)));
+        uint old = asuint(SavedOpaque.Load(int3(id.xy, 0)));
+        if (now != old) InterlockedOr(Mismatch, 1);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0 && Mismatch) InterlockedOr(Changed[0], 1);
+}
+
+Buffer<uint> HasChanges;
+StructuredBuffer<uint> VisibleParams;
+RWBuffer<uint> DrawArgs;
+uint QuadBatchSize;
+
+// One of the two draws has zero instances. The original indirect arguments
+// are untouched so validation, later frames and a depth mismatch stay exact.
+[numthreads(1,1,1)]
+void ChooseCS()
+{
+    bool redraw = HasChanges[0] != 0;
+    uint n = redraw ? VisibleParams[0] : 0;
+    DrawArgs[0] = 6;
+    DrawArgs[1] = n;
+    DrawArgs[2] = DrawArgs[3] = DrawArgs[4] = 0;
+    DrawArgs[5] = 6 * QuadBatchSize;
+    DrawArgs[6] = (n + QuadBatchSize - 1) / QuadBatchSize;
+    DrawArgs[7] = DrawArgs[8] = DrawArgs[9] = 0;
+    DrawArgs[10] = 3;
+    DrawArgs[11] = redraw ? 0 : 1;
+    DrawArgs[12] = DrawArgs[13] = 0;
+}
+
+Texture2D<float4> Layer;
+Texture2D<float> LayerZ;
+
+float4 ReplayPS(float4 pos : SV_Position, out float depth : SV_Depth) : SV_Target0
+{
+    uint2 pixel = uint2(pos.xy);
+    float4 value = Layer.Load(int3(pixel, 0));
+    if (value.a <= 0) discard;
+    depth = LayerZ.Load(int3(pixel - RectMin, 0));
+    return value;
+}

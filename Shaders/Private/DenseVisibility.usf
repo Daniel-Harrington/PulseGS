@@ -1,0 +1,100 @@
+#include "/Engine/Public/Platform.ush"
+#include "/Plugin/NanoGS/Private/GaussianDataTypes.ush"
+
+StructuredBuffer<FGaussianSplatViewData> DenseViewData;
+RWStructuredBuffer<uint> DenseTileOffsets;
+RWStructuredBuffer<uint> CandidateKeys;
+RWStructuredBuffer<uint> DenseDistances;
+RWStructuredBuffer<uint> DenseIds;
+RWStructuredBuffer<uint> DenseSortParams;
+RWStructuredBuffer<uint> DenseSortArgs;
+RWStructuredBuffer<uint> DenseDrawArgs;
+RWStructuredBuffer<uint> CopyArgs;
+uint DenseCount;
+uint DenseTiles;
+uint QuadBatchSize;
+groupshared uint Scan[256];
+
+uint InclusiveScan(uint Lane,uint Value)
+{
+    Scan[Lane]=Value;
+    GroupMemoryBarrierWithGroupSync();
+    for(uint Offset=1;Offset<256;Offset<<=1)
+    {
+        uint Addend=Lane>=Offset?Scan[Lane-Offset]:0;
+        GroupMemoryBarrierWithGroupSync();
+        Scan[Lane]+=Addend;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    return Scan[Lane];
+}
+
+[numthreads(256,1,1)]
+void PrepareCS(uint3 Id : SV_DispatchThreadID)
+{
+    if (Id.x >= DenseCount) return;
+    float4 clip = DenseViewData[Id.x].ClipPosition;
+    uint key = asuint(clip.z / clip.w);
+    CandidateKeys[Id.x] = clip.w > 0 ? key ^ ((-(int)(key >> 31)) | 0x80000000u) : 0xffffffffu;
+}
+
+[numthreads(256,1,1)]
+void CountCS(uint3 Group:SV_GroupID,uint Lane:SV_GroupIndex)
+{
+    uint First=Group.x*1024+Lane*4;
+    uint Count=0;
+    [unroll]for(uint I=0;I<4;++I)if(First+I<DenseCount && CandidateKeys[First+I]!=0xffffffffu)++Count;
+    uint Sum=InclusiveScan(Lane,Count);
+    if(Lane==255)DenseTileOffsets[Group.x]=Sum;
+}
+
+[numthreads(256,1,1)]
+void PrefixCS(uint Lane:SV_GroupIndex)
+{
+    uint Running=0;
+    for(uint Base=0;Base<DenseTiles;Base+=256)
+    {
+        uint Index=Base+Lane;
+        uint Count=Index<DenseTiles?DenseTileOffsets[Index]:0;
+        uint Sum=InclusiveScan(Lane,Count);
+        if(Index<DenseTiles)DenseTileOffsets[Index]=Running+Sum-Count;
+        Running+=Scan[255];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if(Lane==0)
+    {
+        DenseSortParams[0]=Running;DenseSortParams[1]=(Running+1023)/1024;
+        CopyArgs[0]=max(1u,(Running+255)/256);CopyArgs[1]=1;CopyArgs[2]=1;
+        DenseSortArgs[0]=(Running+1023)/1024;DenseSortArgs[1]=1;DenseSortArgs[2]=1;
+        DenseDrawArgs[0]=6;DenseDrawArgs[1]=Running;DenseDrawArgs[2]=0;DenseDrawArgs[3]=0;DenseDrawArgs[4]=0;
+        DenseDrawArgs[5] = 6 * QuadBatchSize;
+        DenseDrawArgs[6] = (Running + QuadBatchSize - 1) / QuadBatchSize;
+        DenseDrawArgs[7] = 0;
+        DenseDrawArgs[8] = 0;
+        DenseDrawArgs[9] = 0;
+    }
+}
+
+[numthreads(256,1,1)]
+void ScatterCS(uint3 Group:SV_GroupID,uint Lane:SV_GroupIndex)
+{
+    uint First=Group.x*1024+Lane*4;
+    uint Count=0;
+    [unroll]for(uint I=0;I<4;++I)if(First+I<DenseCount && CandidateKeys[First+I]!=0xffffffffu)++Count;
+    uint Prefix=InclusiveScan(Lane,Count)-Count;
+    uint Destination=DenseTileOffsets[Group.x]+Prefix;
+    [unroll]for(uint I=0;I<4;++I)
+    {
+        uint Id=First+I;
+        if(Id<DenseCount)
+        {
+            uint Key=CandidateKeys[Id];
+            if(Key!=0xffffffffu)
+            {
+                // Identical depth conversion to CalcDistances.usf. Source IDs
+                // remain unchanged; stable compaction preserves equal-key order.
+                DenseDistances[Destination]=Key;DenseIds[Destination]=Id;++Destination;
+            }
+        }
+    }
+}

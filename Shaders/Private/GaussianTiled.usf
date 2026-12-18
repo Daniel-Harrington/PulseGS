@@ -1,0 +1,287 @@
+// Independent HLSL tile prototype; retains the quarry rasterizer's falloff.
+#include "/Engine/Public/Platform.ush"
+#include "/Plugin/NanoGS/Private/GaussianDataTypes.ush"
+
+StructuredBuffer<FGaussianSplatViewData> SourceView;
+StructuredBuffer<uint> SourceIds;
+StructuredBuffer<uint> SourceParams;
+RWStructuredBuffer<uint> LocalOffsets;
+RWStructuredBuffer<uint> GroupOffsets;
+RWStructuredBuffer<uint> TileKeys;
+RWStructuredBuffer<uint> TileIds;
+RWStructuredBuffer<uint> TileParams;
+RWStructuredBuffer<uint> TileArgs;
+RWStructuredBuffer<uint> FallbackArgs;
+RWStructuredBuffer<uint> Status;
+RWStructuredBuffer<uint2> Ranges;
+uint SourceCount;
+uint GroupCount;
+uint ReferenceCapacity;
+uint2 ImageSize;
+uint2 ImageMin;
+uint2 TileGrid;
+uint TileEdge;
+
+// Conservative quad bounds, including hardware subpixel coverage rounding.
+int4 TileBounds(FGaussianSplatViewData V)
+{
+    float2 Center=(V.ClipPosition.xy/V.ClipPosition.w*float2(.5,-.5)+.5)*ImageSize;
+    float2 Radius=sqrt(V.Axis1*V.Axis1+V.Axis2*V.Axis2)*.5*ImageSize+.03125;
+    int2 Lo=clamp(int2(floor((Center-Radius)/float(TileEdge))),0,int2(TileGrid));
+    int2 Hi=clamp(int2(floor((Center+Radius)/float(TileEdge)))+1,0,int2(TileGrid));
+    return int4(Lo,Hi);
+}
+
+groupshared uint Scan[256];
+uint InclusiveScan(uint Lane,uint Value)
+{
+    Scan[Lane]=min(Value,ReferenceCapacity+1);GroupMemoryBarrierWithGroupSync();
+    for(uint Offset=1;Offset<256;Offset<<=1)
+    {
+        uint Add=Lane>=Offset?Scan[Lane-Offset]:0;
+        GroupMemoryBarrierWithGroupSync();Scan[Lane]=min(Scan[Lane]+Add,ReferenceCapacity+1);GroupMemoryBarrierWithGroupSync();
+    }
+    return Scan[Lane];
+}
+
+[numthreads(256,1,1)]
+void CountCS(uint3 Group:SV_GroupID,uint Lane:SV_GroupIndex)
+{
+    uint First=Group.x*1024+Lane*4;
+    uint Counts[4];uint Total=0;
+    [unroll]for(uint I=0;I<4;++I)
+    {
+        uint Rank=First+I;uint N=0;
+        if(Rank<SourceParams[0])
+        {
+            FGaussianSplatViewData V=SourceView[SourceIds[Rank]];
+            if(V.ClipPosition.w>0)
+            {
+                int4 B=TileBounds(V);N=(B.z-B.x)*(B.w-B.y);
+            }
+        }
+        Counts[I]=N;Total+=N;
+    }
+    uint Prefix=InclusiveScan(Lane,Total)-Total;
+    [unroll]for(uint I=0;I<4;++I)
+    {
+        if(First+I<SourceCount)LocalOffsets[First+I]=Prefix;
+        Prefix+=Counts[I];
+    }
+    if(Lane==255)GroupOffsets[Group.x]=Scan[255];
+}
+
+[numthreads(256,1,1)]
+void PrefixCS(uint Lane:SV_GroupIndex)
+{
+    uint Running=0;
+    for(uint Base=0;Base<GroupCount;Base+=256)
+    {
+        uint Index=Base+Lane;
+        uint N=Index<GroupCount?GroupOffsets[Index]:0;
+        uint Sum=InclusiveScan(Lane,N);
+        if(Index<GroupCount)GroupOffsets[Index]=min(ReferenceCapacity+1,Running+Sum-N);
+        Running=min(ReferenceCapacity+1,Running+Scan[255]);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if(Lane==0)
+    {
+        bool Overflow=Running>ReferenceCapacity;
+        uint N=Overflow?0:Running;
+        TileParams[0]=N;TileParams[1]=(N+1023)/1024;
+        TileArgs[0]=(N+1023)/1024;TileArgs[1]=1;TileArgs[2]=1;
+        FallbackArgs[0]=6;FallbackArgs[1]=Overflow?SourceParams[0]:0;
+        FallbackArgs[2]=0;FallbackArgs[3]=0;FallbackArgs[4]=0;
+        Status[0]=Overflow?1:0;Status[1]=Running;Status[2]=0;
+    }
+}
+
+[numthreads(256,1,1)]
+void ScatterCS(uint3 Id:SV_DispatchThreadID)
+{
+    uint Rank=Id.x;
+    if(Status[0]!=0 || Rank>=SourceParams[0])return;
+    uint SourceId=SourceIds[Rank];FGaussianSplatViewData V=SourceView[SourceId];
+    if(V.ClipPosition.w<=0)return;
+    int4 B=TileBounds(V);
+    uint Dest=GroupOffsets[Rank/1024]+LocalOffsets[Rank];
+    // Source rank order is preserved before the stable tile-ID radix sort.
+    for(int Y=B.y;Y<B.w;++Y)for(int X=B.x;X<B.z;++X)
+    {
+        TileKeys[Dest]=Y*TileGrid.x+X;TileIds[Dest]=Rank;++Dest;
+    }
+}
+
+[numthreads(256,1,1)]
+void ResetRangesCS(uint3 Id:SV_DispatchThreadID)
+{
+    if(Id.x<TileGrid.x*TileGrid.y)Ranges[Id.x]=uint2(0,0);
+}
+
+[numthreads(256,1,1)]
+void RangesCS(uint3 Group:SV_GroupID,uint Lane:SV_GroupIndex)
+{
+    // Reuse the sort's ceil(N/1024) dispatch arguments.
+    [unroll]for(uint I=0;I<4;++I)
+    {
+        uint Index=Group.x*1024+Lane+I*256;
+        uint N=TileParams[0];
+        if(Index<N)
+        {
+            uint Tile=TileKeys[Index];
+            if(Index>0 && TileKeys[Index-1]==Tile && TileIds[Index]<=TileIds[Index-1]) InterlockedAdd(Status[2],1);
+            if(Index==0 || TileKeys[Index-1]!=Tile)Ranges[Tile].x=Index;
+            if(Index+1==N || TileKeys[Index+1]!=Tile)Ranges[Tile].y=Index+1;
+        }
+    }
+}
+
+[numthreads(1,1,1)]
+void FinalizeCS(uint3 Id:SV_DispatchThreadID)
+{
+    if(Status[2]!=0){Status[0]=2;FallbackArgs[1]=SourceParams[0];}
+}
+
+#if TILE_RENDER
+Texture2D<float> OpaqueDepth;
+RWTexture2D<float4> OutputColor;
+RWTexture2D<float> OutputDepth;
+RWTexture2D<float4> OutputVelocity;
+#if TILE_STATS
+RWTexture2D<uint4> OutputSamples;
+#endif
+float4x4 PrevTranslatedWorldToClip;
+float3 PreViewTranslation;
+float3 PrevPreViewTranslation;
+
+struct FTileSplat
+{
+    float2 Center;
+    float4 InverseAxes;
+    float4 Color;
+    float Depth;
+    uint Id;
+};
+groupshared FTileSplat Batch[256];
+
+float4 EncodeTileVelocity(FGaussianSplatViewData V)
+{
+    float3 PreviousWorld=V.TranslatedWorldPos-PreViewTranslation+PrevPreViewTranslation;
+    float4 PreviousClip=mul(float4(PreviousWorld,1),PrevTranslatedWorldToClip);
+    float3 Velocity=V.ClipPosition.xyz/V.ClipPosition.w-PreviousClip.xyz/PreviousClip.w;
+    Velocity.xy=sign(Velocity.xy)*sqrt(abs(Velocity.xy))*(2.0/sqrt(2.0));
+    return float4(Velocity.xy*(.499*.5)+32767.0/65535.0,Velocity.z*(.499*.5)+32767.0/65535.0,0);
+}
+
+[numthreads(TILE_EDGE,TILE_EDGE,1)]
+void RenderCS(uint3 Group:SV_GroupID,uint3 Thread:SV_GroupThreadID,uint Lane:SV_GroupIndex)
+{
+    uint2 Pixel=Group.xy*TILE_EDGE+Thread.xy;
+    bool ValidPixel=all(Pixel<ImageSize);
+    if(Status[0]!=0)
+    {
+        if(ValidPixel){OutputColor[Pixel]=0;OutputDepth[Pixel]=0;OutputVelocity[Pixel]=0;
+#if TILE_STATS
+            OutputSamples[Pixel]=0;
+#endif
+        }
+        return;
+    }
+    uint2 Range=Ranges[Group.y*TileGrid.x+Group.x];
+    float SceneDepth=ValidPixel?OpaqueDepth.Load(int3(Pixel+ImageMin,0)):1.0;
+    float4 Color=0;float Depth=SceneDepth;uint LastId=0;bool Written=false;
+#if TILE_STATS
+    uint DepthPassed=0;uint BlendedSamples=0;
+#endif
+    for(uint Start=Range.x;Start<Range.y;Start+=256)
+    {
+        for(uint Slot=Lane;Slot<256;Slot+=TILE_EDGE*TILE_EDGE)
+        {
+        uint Index=Start+Slot;
+        if(Index<Range.y)
+        {
+            uint Id=SourceIds[TileIds[Index]];FGaussianSplatViewData V=SourceView[Id];
+            FTileSplat S;
+            S.Center=(V.ClipPosition.xy/V.ClipPosition.w*float2(.5,-.5)+.5)*ImageSize;
+            float2 A=V.Axis1*float2(.5,-.5)*ImageSize;
+            float2 B=V.Axis2*float2(.5,-.5)*ImageSize;
+            float Det=A.x*B.y-A.y*B.x;
+            S.InverseAxes=abs(Det)>1e-20?float4(B.y,-B.x,-A.y,A.x)/Det:float4(1e20,0,0,1e20);
+            S.Color=float4(UnpackHalf2x16(V.PackedColorRG),UnpackHalf2x16(V.PackedColorBA));
+            S.Depth=V.ClipPosition.z/V.ClipPosition.w;S.Id=Id;
+#if TILE_MASK
+            // Eight 8x4 subtiles packed into unused ID bits. The C++ guard
+            // enables this only when every source ID fits in 24 bits.
+            float2 Extent=sqrt(A*A+B*B)+.03125;
+            float2 Lo=S.Center-Extent-float2(Group.xy*TILE_EDGE);
+            float2 Hi=S.Center+Extent-float2(Group.xy*TILE_EDGE);
+            uint Columns=(Lo.x<8?1u:0u)|(Hi.x>=8?2u:0u);uint Mask=0;
+            [unroll]for(uint Row=0;Row<4;++Row)
+                if(Lo.y<float((Row+1)*4) && Hi.y>=float(Row*4))Mask|=Columns<<(Row*2);
+            S.Id|=Mask<<24;
+#endif
+            Batch[Slot]=S;
+        }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint N=min(256,Range.y-Start);
+        if(ValidPixel)
+        {
+            for(uint I=0;I<N;++I)
+            {
+                FTileSplat S=Batch[I];
+                if(S.Depth<Depth || S.Depth<0 || S.Depth>1)continue;
+#if TILE_STATS
+                ++DepthPassed;
+#endif
+#if TILE_MASK
+                uint PixelBit=1u<<((Thread.x/8)+(Thread.y/4)*2);
+                if(((S.Id>>24)&PixelBit)==0)continue;
+#endif
+                float2 Delta=float2(Pixel)+.5-S.Center;
+                float2 Local=float2(dot(S.InverseAxes.xy,Delta),dot(S.InverseAxes.zw,Delta));
+                float Radius=dot(Local,Local);
+                if(Radius>1)continue;
+                float Alpha=saturate((exp(-4.0*Radius)-exp(-4.0))/(1.0-exp(-4.0))*S.Color.a);
+                if(Alpha<1.0/255.0)continue;
+#if TILE_STATS
+                ++BlendedSamples;
+#endif
+                // The reference target is RGBA16F: keep its per-layer rounding.
+                precise float4 Blended=float4(S.Color.rgb*Alpha,Alpha)+Color*(1.0-Alpha);
+                Color=f16tof32(f32tof16(Blended));Depth=S.Depth;
+#if TILE_MASK
+                LastId=S.Id&0x00ffffffu;
+#else
+                LastId=S.Id;
+#endif
+                Written=true;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if(ValidPixel)
+    {
+        OutputColor[Pixel]=Color;OutputDepth[Pixel]=Depth;
+        OutputVelocity[Pixel]=Written?EncodeTileVelocity(SourceView[LastId]):float4(0,0,0,0);
+#if TILE_STATS
+        OutputSamples[Pixel]=uint4(Range.y-Range.x,DepthPassed,BlendedSamples,0);
+#endif
+    }
+}
+#endif
+
+#if PIXELSHADER
+Texture2D<float4> TiledColor;
+Texture2D<float> TiledDepth;
+Texture2D<float4> TiledVelocity;
+uint2 PresentMin;
+struct FPresentOutput{float4 Color:SV_Target0;float4 Velocity:SV_Target1;float Depth:SV_Depth;};
+FPresentOutput PresentPS(float4 Position:SV_Position)
+{
+    int3 P=int3(uint2(Position.xy)-PresentMin,0);
+    FPresentOutput O;O.Color=TiledColor.Load(P);
+    if(O.Color.a<=0)discard;
+    O.Depth=TiledDepth.Load(P);O.Velocity=TiledVelocity.Load(P);return O;
+}
+#endif

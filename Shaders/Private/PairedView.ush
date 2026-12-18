@@ -1,0 +1,307 @@
+// Parallel eyes share a depth ordering. Projection and radiance are eye-specific.
+// Only the full-density, single-proxy colour path uses this permutation.
+RWStructuredBuffer<FGaussianSplatViewData> PairView;
+float4x4 PairClip;
+float4x4 PairWorldToView;
+float3 PairCamera;
+float2 PairFocal;
+
+bool ProjectEye(float4 clipPos, float4 worldPos, float3x3 cov, float4x4 V, float2 focal,
+                out FGaussianSplatViewData v)
+{
+    v = (FGaussianSplatViewData)0;
+    float3 pos = mul(worldPos, V).xyz;
+    float2 limit = 1.3 * ((ScreenSize * .5) / focal);
+    pos.xy = clamp(pos.xy / pos.z, -limit, limit) * pos.z;
+    float2x2 projected = CalcCovariance2D(cov, (float3x3)V, pos, focal);
+    float2 a, b;
+    DecomposeCovariance2D(projected, a, b);
+    a = a / ScreenSize * 4;
+    b = b / ScreenSize * 4;
+    if (any(isnan(a)) || any(isinf(a)) || length(a) > 2) a = float2(.01, 0);
+    if (any(isnan(b)) || any(isinf(b)) || length(b) > 2) b = float2(0, .01);
+    float2 center = clipPos.xy / clipPos.w;
+    float2 extent = abs(a) + abs(b);
+    v.ClipPosition = clipPos;
+    v.Axis1 = a;
+    v.Axis2 = b;
+    return !(any(center - extent > 1) || any(center + extent < -1));
+}
+
+float3 PairRadiance(float3 camera, float3 position, float3 dc, float3 sh[15])
+{
+    float3 d = mul(normalize(camera - position), transpose((float3x3)LocalToWorld));
+    float3 dir = normalize(-float3(d.y, -d.z, d.x));
+    return max(.5 + EvaluateSH(dir, dc, sh, SHOrder), 0);
+}
+
+#if !GS_HGM
+void ProjectPair(uint id)
+{
+    FUnpackedSplat splat = UnpackSplat(PackedSplatBuffer, id);
+    float4 world = mul(float4(splat.Position, 1), LocalToWorld);
+    float4 clipL = mul(world, WorldToClip);
+    if (clipL.w <= 0) { CandidateKeys[id] = 0xffffffffu; return; }
+    float3x3 localCov = CalcCovariance3D(splat.Rotation, splat.Scale * SplatScale);
+    float3x3 M = (float3x3)LocalToWorld;
+    float3x3 cov = mul(transpose(M), mul(localCov, M));
+    FGaussianSplatViewData l, r;
+    bool leftValid = ProjectEye(clipL, world, cov, WorldToView, FocalLength, l);
+    bool rightValid = ProjectEye(mul(world, PairClip), world, cov, PairWorldToView, PairFocal, r);
+    if (!(leftValid || rightValid)) { CandidateKeys[id] = 0xffffffffu; return; }
+    uint k = asuint(clipL.z / clipL.w);
+    CandidateKeys[id] = k ^ ((-(int)(k >> 31)) | 0x80000000u);
+    float3 cl = splat.ColorOpacity.rgb, cr = cl;
+    if (UseSHRendering && NumSHCoeffs > 0)
+    {
+        float3 dc, sh[15];
+        LoadSH(SHBuffer, id, SHBufferCoeffs, NumSHCoeffs, dc, sh);
+        cl = PairRadiance(CameraPosition, world.xyz, dc, sh);
+        cr = PairRadiance(PairCamera, world.xyz, dc, sh);
+    }
+    float alpha = splat.ColorOpacity.a * OpacityScale;
+    l.PackedColorRG = PackHalf2x16(cl.rg);
+    l.PackedColorBA = PackHalf2x16(float2(cl.b, alpha));
+    r.PackedColorRG = PackHalf2x16(cr.rg);
+    r.PackedColorBA = PackHalf2x16(float2(cr.b, alpha));
+    // Missing in one eye only => the VS emits a degenerate primitive in that eye.
+    if (!leftValid) l.ClipPosition.w = -1;
+    if (!rightValid) r.ClipPosition.w = -1;
+    ViewDataBuffer[id] = l;
+    PairView[id] = r;
+}
+#else
+float4 HGMOptions;
+
+#if GS_MOTION
+Texture2D<uint> MotionTiles;
+uint MotionEye;
+#if GS_DEPTH_GATE
+Texture2D<float> GateZ;
+float GateScale;
+// A conservative circular bound on the projected support, before either
+// covariance decomposition or fetching the 15 higher SH coefficients.
+bool Behind(float4 clip,float sigma,float2 focal,uint eye)
+{
+    float2 c=(clip.xy/clip.w*float2(.5,-.5)+.5)*ScreenSize;
+    float2 r=2.84*sqrt(.3+(sigma*sigma)/(clip.w*clip.w)*(focal*focal+.423*ScreenSize*ScreenSize))+.07;
+    int2 a=int2(clamp(c-r,0,ScreenSize-1))>>3;
+    int2 b=int2(clamp(c+r,0,ScreenSize-1))>>3;
+    if(any(b-a>1)) return false;
+    int shift=eye*((uint(ScreenSize.x)+7)/8);
+    a.x+=shift;b.x+=shift;
+    float z=min(min(GateZ.Load(int3(a,0)),GateZ.Load(int3(b,0))),
+                min(GateZ.Load(int3(a.x,b.y,0)),GateZ.Load(int3(b.x,a.y,0))));
+    return z>clip.z/clip.w+1e-6;
+}
+#endif
+bool NeedsRepair(FGaussianSplatViewData v,uint eye,float reach)
+{
+    float2 pixel=(.5+float2(.5,-.5)*v.ClipPosition.xy/v.ClipPosition.w)*ScreenSize;
+    float2 span=MotionEye>=2 ? reach*sqrt(v.Axis1*v.Axis1+v.Axis2*v.Axis2) : abs(v.Axis1)+abs(v.Axis2);
+    // Integer cells refer to pixel centres. Exclude a neighbour only if
+    // even its nearest centre lies beyond the surviving alpha support.
+    float2 radius=span*(.5*ScreenSize)+(MotionEye>=2 ? -.44 : .6);
+    bool fine=MotionEye>=4;
+    uint bits=fine?4:1;
+    uint step=fine?1:2;
+    int2 mn=int2(clamp(pixel-radius,0,ScreenSize-1));
+    int2 mx=int2(clamp(pixel+radius,0,ScreenSize-1));
+    int2 a=(mn>>step)-1;
+    int2 b=mx>>step;
+    int shift=eye*(fine ? ((uint(ScreenSize.x)+1)/2):((uint(ScreenSize.x)+3)/4));
+    uint br=MotionTiles.Load(int3(b.x+shift,b.y,0));
+    if(fine && all(b==a+1))
+    {
+        uint mask=(mn.x&1 ? 10u:15u) & (mx.x&1 ? 15u:5u)
+                 & (mn.y&1 ? 12u:15u) & (mx.y&1 ? 15u:3u);
+        return (br&mask)!=0;
+    }
+    uint bl=a.x<0 ? 0 : MotionTiles.Load(int3(a.x+shift,b.y,0));
+    uint tr=a.y<0 ? 0 : MotionTiles.Load(int3(b.x+shift,a.y,0));
+    uint tl=any(a<0) ? 0 : MotionTiles.Load(int3(a.x+shift,a.y,0));
+    return (((br>>bits)+(tl>>bits)-(bl>>bits)-(tr>>bits))&(0x7fffffffu>>bits))!=0;
+}
+#endif
+
+// Solve the shifted Gaussian analytically at the existing alpha discard.
+// Leave a small guard for rasterizer precision. Keep the original local
+// coordinates at the new corners so the interior Gaussian never shrinks.
+float Trim(float opacity)
+{
+    const float e = exp(-4.0);
+    return min(1, sqrt(max(0,-.25*log(e+(1-e)/(255*opacity))))+.004);
+}
+
+void ProjectPair(uint id, uint node = 0, uint base = 0, uint count = 0)
+{
+    float3 pos, rgb;
+    float alpha;
+    float3x3 localCov;
+    float sigma;
+    float4 rotation=0;
+    float3 scale=0;
+#if GS_HGM
+    if (count != 0)
+    {
+        pos = asfloat(FoveationHierarchy.Load3(base + 16*node));
+        uint addr = base + 16*count + 32*node;
+        float4 a = asfloat(FoveationHierarchy.Load4(addr));
+        float4 b = asfloat(FoveationHierarchy.Load4(addr+16));
+        localCov = float3x3(a.x,a.y,a.z, a.y,a.w,b.x, a.z,b.x,b.y)*(SplatScale*SplatScale);
+        // Conserve the integral of the shifted Gaussian within a reduced
+        // support. The exact trim mode has support=1 and unity gain.
+        float radius = abs(HGMOptions.w);
+        float u = 4*radius*radius;
+        // A narrow continuous fade at the support boundary prevents a
+        // rectangular silhouette. Approximate its area at the midpoint.
+        if (radius < 1) u *= .9375;
+        float mass = 1-exp(-u)-u*exp(-4.0);
+        float gain = (1-5*exp(-4.0))/mass;
+        alpha = b.z * OpacityScale * gain;
+        if (HGMOptions.y > 0)
+        {
+            uint fine = (SplatCount+3)/4, roots = (fine+15)/16, middle = (fine+3)/4;
+            uint meta = 4*SplatCount + 144*(fine+roots+middle) + 16*fine;
+            uint index = node + (count==fine ? 0 : count==roots ? fine : fine+roots);
+            uint fit = FoveationHierarchy.Load(meta+8*index+4);
+            localCov *= f16tof32(fit & 65535u);
+            alpha = f16tof32(fit >> 16)*OpacityScale;
+        }
+        sigma=sqrt(max(0,localCov[0][0]+localCov[1][1]+localCov[2][2]));
+        rgb = 0;
+    }
+    else
+#endif
+    {
+        FUnpackedSplat splat = UnpackSplat(PackedSplatBuffer,id);
+        pos = splat.Position;
+        alpha = splat.ColorOpacity.a * OpacityScale;
+        rgb = splat.ColorOpacity.rgb;
+        scale=splat.Scale*SplatScale;
+        rotation=splat.Rotation;
+        sigma=max(scale.x,max(scale.y,scale.z));
+        localCov=(float3x3)0;
+    }
+#if GS_HGM
+    alpha = f16tof32(f32tof16(alpha));
+    if (alpha < 1.0/255.0) return;
+#endif
+    float4 world = mul(float4(pos, 1), LocalToWorld);
+    float4 clipL = mul(world, WorldToClip);
+    if (clipL.w <= 0) { CandidateKeys[id] = 0xffffffffu; return; }
+#if GS_DEPTH_GATE
+    bool rejectL=Behind(clipL,sigma*GateScale,FocalLength,MotionEye&1);
+    bool rejectR=true;
+#if GS_PAIR
+    rejectR=Behind(mul(world,PairClip),sigma*GateScale,PairFocal,1);
+#endif
+    if(rejectL && rejectR) return;
+#endif
+    if(count==0) localCov=CalcCovariance3D(rotation,scale);
+    float3x3 M = (float3x3)LocalToWorld;
+    float3x3 cov = mul(transpose(M), mul(localCov, M));
+    FGaussianSplatViewData l, r;
+    bool leftValid = ProjectEye(clipL, world, cov, WorldToView, FocalLength, l);
+#if GS_PAIR
+    bool rightValid = ProjectEye(mul(world, PairClip), world, cov, PairWorldToView, PairFocal, r);
+#else
+    bool rightValid = false;
+#endif
+#if GS_MOTION
+#if GS_DEPTH_GATE
+    leftValid=leftValid && !rejectL;
+    rightValid=rightValid && !rejectR;
+#endif
+    float reach=HGMOptions.w>0 ? Trim(alpha) : 1;
+    if (leftValid) leftValid=NeedsRepair(l,MotionEye&1,reach);
+#if GS_PAIR
+    if (rightValid) rightValid=NeedsRepair(r,1,reach);
+#endif
+#endif
+    if (!(leftValid || rightValid)) { CandidateKeys[id] = 0xffffffffu; return; }
+    uint k = asuint(clipL.z / clipL.w);
+    CandidateKeys[id] = k ^ ((-(int)(k >> 31)) | 0x80000000u);
+    float3 cl = rgb, cr = cl;
+    if (UseSHRendering && NumSHCoeffs > 0)
+    {
+        float3 dc, sh[15];
+#if GS_HGM
+        if (count != 0)
+            LoadSH(FoveationHierarchy, node, 16, NumSHCoeffs, dc, sh, base + 48*count);
+        else
+#endif
+            LoadSH(SHBuffer, id, SHBufferCoeffs, NumSHCoeffs, dc, sh);
+        cl = PairRadiance(CameraPosition, world.xyz, dc, sh);
+#if GS_PAIR
+        cr = PairRadiance(PairCamera, world.xyz, dc, sh);
+#endif
+    }
+#if GS_HGM
+    float bound = count != 0 ? HGMOptions.w : 1;
+    l.Padding = bound>0 && bound<1 ? asuint(1/(bound*bound)) : 0;
+    l.TranslatedWorldPosPad = HGMOptions.w > 0 ? min(bound,Trim(alpha))-1 : 0;
+#endif
+    l.PackedColorRG = PackHalf2x16(cl.rg);
+    l.PackedColorBA = PackHalf2x16(float2(cl.b, alpha));
+    if (!leftValid) l.ClipPosition.w = -1;
+    ViewDataBuffer[id] = l;
+#if GS_PAIR
+    r.Padding = l.Padding;
+    r.TranslatedWorldPosPad = l.TranslatedWorldPosPad;
+    r.PackedColorRG = PackHalf2x16(cr.rg);
+    r.PackedColorBA = PackHalf2x16(float2(cr.b, alpha));
+    if (!rightValid) r.ClipPosition.w = -1;
+    PairView[id] = r;
+#endif
+}
+
+#if GS_HGM
+void ProjectGroup(uint group)
+{
+    uint fine = (SplatCount+3)/4;
+    if (HGMOptions.x <= 6)
+    {
+        // In a detail-dominated view, walking source IDs in order coalesces
+        // packed geometry, SH and both output streams. Preserve stable ties.
+        uint id = group;
+        if (id >= SplatCount) return;
+        uint tag = FoveationHierarchy.Load(4*id);
+        uint g = tag & 0x7fffffffu;
+        float selection = GroupWeights[g].x;
+        if (selection==0) ProjectPair(id);
+        else if (selection>0 && (tag>>31))
+        {
+            uint roots = (fine+15)/16;
+            uint start = 4*SplatCount;
+            uint node = selection==2 ? g>>2 : selection==3 ? g>>4 : g;
+            uint offset = selection==2 ? 144*(fine+roots)+16*fine : selection==3 ? 144*fine : 0;
+            uint count = selection==2 ? (fine+3)/4 : selection==3 ? roots : fine;
+            ProjectPair(id,node,start+offset,count);
+        }
+        return;
+    }
+    if (group>=fine) return;
+    float mode = GroupWeights[group].x;
+    if (mode<0) return;
+    uint coarse = (fine+15)/16;
+    uint base = 4*SplatCount;
+    uint4 ids = FoveationHierarchy.Load4(base+144*(fine+coarse)+16*group);
+    if (mode>0)
+    {
+        if (mode==2)
+            ProjectPair(ids.x,group>>2,base+144*(fine+coarse)+16*fine,(fine+3)/4);
+        else
+        {
+            bool root = mode>2;
+            ProjectPair(ids.x,root ? group>>4 : group,root ? base+144*fine : base,root ? coarse : fine);
+        }
+    }
+    else
+    {
+        [loop] for (uint i=0;i<4;i++) if (ids[i]<SplatCount) ProjectPair(ids[i]);
+    }
+}
+#endif
+
+#endif
