@@ -10,15 +10,15 @@ These measurements come from the **PulseGS development demo**. The packaged prev
 
 ## Reconstruction frames
 
-The [README](../README.md) shows left-eye captures from two additional Gorge Test 2 desktop demo runs with Adaptive + Micro. The overview shows rows 320 through 1119 of the 1832 × 1920 frame. Both close-ups show the complete eye view at the same camera pose, 50 cm from the target along the surface normal.
+The [README](../README.md) shows the snow-covered ledge in Gorge Test 2. The desktop demo ran Adaptive + Micro and turned 11° to reach a saved Unreal `LogLoc` viewpoint. Both full-size images show the complete 1832 × 1920 left-eye view with identical eye position and direction.
 
-| Capture | Sequence and view frame | What the renderer did |
-| --- | --- | --- |
-| [Overview](Images/Gorge-wide.png) | Travel, 1063 | Reprojected during a turn |
-| [Moving](Images/Gorge-moving.png) | Turn to stop, 1063 | Reprojected the last change in pose using a six-frame-old view |
-| [Stationary](Images/Gorge-still.png) | Turn to stop, 1075 | Reused the full-detail result after checking depth, 12 frames after arrival |
+| Capture | View frame | What the renderer did |
+| --- | ---: | --- |
+| [Overview](Images/Gorge-wide.png) | 106 | Shows rows 464 through 1263 of the stationary frame |
+| [Moving](Images/Gorge-moving.png) | 94 | Reprojected the last step of the turn from a five-frame-old view |
+| [Stationary](Images/Gorge-still.png) | 106 | Reused the full-detail view after checking depth, 12 frames after arrival |
 
-The moving close-up scored **0.98742 interior luminance SSIM** with **1.076 mean absolute RGB error** in 8-bit units against the stationary image. The stationary colour and depth buffers both matched the [unmerged Full reference](stationary.csv) byte for byte (pose 8, left eye). This pair illustrates one camera turn. The micromovement averages below cover a different sequence.
+Against the stationary image, the moving frame scored **0.97757 interior luminance SSIM** with **1.581 mean absolute RGB error** in 8-bit units. The renderer refreshed full detail at frame 95. Its colour and depth buffers matched frame 106 byte for byte in both eyes. The timing and micromovement tests below use separate camera paths.
 
 The PNGs use the same clipped linear-to-sRGB conversion as the colour test. The small previews are downsampled. The linked full-size images preserve every converted RGB value in the displayed region. No sharpening, retouching or generated detail was applied.
 
